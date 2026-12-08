@@ -9,6 +9,7 @@ const _utils = window.SKYWEBPRO_UTILS || {};
 const escapeHtml = _utils.escapeHtml || (s => String(s ?? ''));
 const sanitizeHttpUrl = _utils.sanitizeHttpUrl || (() => '');
 const toSafeProfileId = _utils.toSafeProfileId || (v => String(v ?? ''));
+const getTopYouTubeVideoId = _utils.getTopYouTubeVideoId || (() => '');
 
 function autoLinkText(text) {
   const escaped = escapeHtml(String(text || ''));
@@ -141,6 +142,9 @@ function appendCards(el, html) {
   const d = document.createElement('div');
   d.innerHTML = html;
   while (d.firstChild) el.appendChild(d.firstChild);
+  // MutationObserver の設定前に描画された初回フィードでもHLS/自動翻訳を初期化する
+  if (typeof mountHlsVideos === 'function') mountHlsVideos(el);
+  if (typeof scheduleAutoTranslations === 'function') scheduleAutoTranslations(el);
 }
 
 function addLoadMoreBtn(feedEl, tab, extra = {}) {
@@ -170,7 +174,8 @@ function renderVideoEmbed(embed) {
   const src = sanitizeHttpUrl(candidate.playlist || candidate.video?.ref?.link || candidate.video?.url || '');
   if (!src) return '';
   const type = /\.m3u8(?:$|\?)/i.test(src) ? 'application/x-mpegURL' : 'video/mp4';
-  return `<video class="post-video" controls playsinline preload="metadata" ${type === 'application/x-mpegURL' ? `data-hls-src="${escapeHtml(src)}"` : `src="${escapeHtml(src)}"`} poster="${escapeHtml(sanitizeHttpUrl(candidate.thumbnail || ''))}" aria-label="${escapeHtml(candidate.alt || '投稿動画')}">${type === 'application/x-mpegURL' ? '' : `<source src="${escapeHtml(src)}" type="${type}"/>`}お使いのブラウザでは動画を再生できません。</video>`;
+  const poster = sanitizeHttpUrl(candidate.thumbnail || '');
+  return `<div class="post-video-wrap"><video class="post-video" controls playsinline webkit-playsinline preload="metadata" ${type === 'application/x-mpegURL' ? `data-hls-src="${escapeHtml(src)}"` : `src="${escapeHtml(src)}"`}${poster ? ` poster="${escapeHtml(poster)}"` : ''} aria-label="${escapeHtml(candidate.alt || '投稿動画')}">${type === 'application/x-mpegURL' ? '' : `<source src="${escapeHtml(src)}" type="${type}"/>`}お使いのブラウザでは動画を再生できません。</video><div class="post-video-error hidden">動画を読み込めませんでした</div></div>`;
 }
 
 function shouldAutoLoadFeedImages() {
@@ -183,6 +188,13 @@ function shouldAutoLoadFeedImages() {
   const t = String(conn.type || '').toLowerCase();
   if (t) return t === 'wifi';
   return true;
+}
+
+function renderYouTubeEmbed(text, facets) {
+  const id = getTopYouTubeVideoId(text, facets);
+  if (!id) return '';
+  const src = `https://www.youtube-nocookie.com/embed/${encodeURIComponent(id)}?rel=0`;
+  return `<div class="youtube-embed"><iframe src="${src}" title="YouTube動画" loading="lazy" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe></div>`;
 }
 
 function renderImagesGrid(images) {
@@ -251,6 +263,7 @@ function renderPostCard(item, myDid, opts = {}) {
   const images    = getEmbedImages(post.embed);
   const quoteHtml = renderQuoteEmbed(post.embed);
   const videoHtml = renderVideoEmbed(post.embed);
+  const youtubeHtml = renderYouTubeEmbed(record.text || '', record.facets || []);
   const isMine    = post.author.did === myDid;
 
   const liked     = !!post.viewer?.like;
@@ -285,11 +298,12 @@ function renderPostCard(item, myDid, opts = {}) {
         <span class="post-time">${formatTime(record.createdAt)}</span>
       </div>
       <div class="post-text">${renderRichText(record.text||'', record.facets)}</div>
+      ${youtubeHtml}
       ${images.length ? renderImagesGrid(images) : ''}
       ${videoHtml}
       ${quoteHtml}
       <div class="post-actions">
-        <button class="act-btn reply-btn" data-uri="${uri}" data-cid="${cid}" data-handle="${handle}" title="返信">
+        <button class="act-btn reply-btn" data-uri="${uri}" data-cid="${cid}" data-handle="${handle}" data-root-uri="${escapeHtml(record?.reply?.root?.uri || uri)}" data-root-cid="${escapeHtml(record?.reply?.root?.cid || cid)}" title="返信">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
           <span class="act-count">${post.replyCount||0}</span>
         </button>

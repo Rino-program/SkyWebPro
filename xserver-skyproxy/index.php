@@ -190,6 +190,7 @@ function apply_cors(array $allowedOrigins): void
         header('Access-Control-Allow-Credentials: true');
         header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
         header('Access-Control-Allow-Headers: Authorization, Content-Type, Atproto-Proxy, X-Requested-With');
+        header('Access-Control-Expose-Headers: X-Skyproxy-Image-Width, X-Skyproxy-Image-Height');
         header('Access-Control-Max-Age: 600');
     }
 }
@@ -241,7 +242,7 @@ function token_did_from_auth_header(string $authHeader): string
 
 require_once __DIR__ . '/image-processing.php';
 
-function forward_request(string $targetUrl, string $method, string $authHeader, string $rawBody = '', ?string $contentType = null): array
+function forward_request(string $targetUrl, string $method, string $authHeader, string $rawBody = '', ?string $contentType = null, int $timeoutSec = 30): array
 {
     $forwardHeaders = [];
     if ($contentType === null) {
@@ -261,7 +262,7 @@ function forward_request(string $targetUrl, string $method, string $authHeader, 
     curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
     curl_setopt($ch, CURLOPT_HTTPHEADER, $forwardHeaders);
-    curl_setopt($ch, CURLOPT_TIMEOUT, 30);
+    curl_setopt($ch, CURLOPT_TIMEOUT, max(5, $timeoutSec));
     curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 8);
     curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
     curl_setopt($ch, CURLOPT_HEADER, true);
@@ -343,9 +344,24 @@ $allow = load_allowlist($configPath, $cachePath);
 $allowedHandles = $allow['allowedHandles'];
 $allowedDids = $allow['allowedDids'];
 $authHeader = get_auth_header();
+$requestContentLength = (int)($_SERVER['CONTENT_LENGTH'] ?? 0);
+$maxProxyBodyBytes = 60 * 1024 * 1024;
+if ($requestContentLength > $maxProxyBodyBytes) {
+    json_out(413, [
+        'error' => 'PayloadTooLarge',
+        'message' => 'アップロードサイズが大きすぎます（プロキシ上限 60MB）。',
+    ]);
+}
 $requestBody = file_get_contents('php://input');
 if ($requestBody === false) {
     $requestBody = '';
+}
+// post_max_size 超過時は PHP が body を破棄するため、空bodyをそのまま転送しない
+if ($requestBody === '' && $requestContentLength > 0) {
+    json_out(413, [
+        'error' => 'PayloadTooLarge',
+        'message' => 'アップロードを受信できませんでした。サーバーの受信上限を超えている可能性があります。画像は2MB以下にしてください。',
+    ]);
 }
 $requestContentType = (string)($_SERVER['CONTENT_TYPE'] ?? '');
 $query = $_SERVER['QUERY_STRING'] ?? '';
@@ -412,6 +428,9 @@ $targetHost = 'https://bsky.social';
 if (starts_with($path, '/xrpc/chat.bsky.convo.')) {
     $targetHost = 'https://api.bsky.chat';
 }
+if (starts_with($path, '/xrpc/app.bsky.video.')) {
+    $targetHost = 'https://video.bsky.app';
+}
 
 if ($path === '/xrpc/com.atproto.server.refreshSession') {
     $pds = resolve_pds_from_did($tokenDid);
@@ -422,11 +441,25 @@ if ($path === '/xrpc/com.atproto.server.refreshSession') {
 
 $forwardBody = $requestBody;
 $forwardContentType = $requestContentType;
+$processedImage = null;
 if ($path === '/xrpc/com.atproto.repo.uploadBlob') {
     $processed = process_upload_blob_image($requestBody, $requestContentType);
+    if (is_array($processed) && isset($processed['error'])) {
+        json_out(415, [
+            'error' => (string)$processed['error'],
+            'message' => (string)($processed['message'] ?? 'この画像は処理できません。'),
+        ]);
+    }
     if (is_array($processed) && !empty($processed['body']) && isset($processed['contentType'])) {
+        if ((int)($processed['outputBytes'] ?? 0) > 2000000) {
+            json_out(413, [
+                'error' => 'ImageTooLarge',
+                'message' => '画像を2MB以下に圧縮できませんでした。より小さい画像を選択してください。',
+            ]);
+        }
         $forwardBody = (string)$processed['body'];
         $forwardContentType = (string)$processed['contentType'];
+        $processedImage = $processed;
         error_log(sprintf(
             'uploadBlob optimized: %dx%d %d bytes -> %dx%d %d bytes (quality %d)',
             (int)($processed['sourceWidth'] ?? 0),
@@ -441,12 +474,23 @@ if ($path === '/xrpc/com.atproto.repo.uploadBlob') {
 }
 
 $targetUrl = rtrim($targetHost, '/') . $path . ($query !== '' ? ('?' . $query) : '');
-$result = forward_request($targetUrl, $method, $authHeader, $forwardBody, $forwardContentType);
+$forwardTimeout = starts_with($path, '/xrpc/app.bsky.video.') ? 120 : 30;
+$result = forward_request($targetUrl, $method, $authHeader, $forwardBody, $forwardContentType, $forwardTimeout);
 if (!$result['ok']) {
     json_out((int)$result['status'], [
         'error' => 'proxy_failed',
         'detail' => $result['body'],
     ]);
+}
+
+// 実際に保存された画像の寸法をクライアントへ返す（aspectRatio用）
+if (is_array($processedImage)) {
+    $outWidth = (int)($processedImage['outputWidth'] ?? 0);
+    $outHeight = (int)($processedImage['outputHeight'] ?? 0);
+    if ($outWidth > 0 && $outHeight > 0) {
+        header('X-Skyproxy-Image-Width: ' . $outWidth);
+        header('X-Skyproxy-Image-Height: ' . $outHeight);
+    }
 }
 
 http_response_code((int)$result['status']);

@@ -5,6 +5,9 @@ RewriteBase /skyproxy/
 RewriteCond %{HTTP:Authorization} ^(.*)
 RewriteRule ^ - [E=HTTP_AUTHORIZATION:%1]
 
+# 許可ユーザー設定・PHP設定は直接配信しない
+RewriteRule ^(allowed-users(\.cache)?\.json|\.user\.ini)$ - [F,L]
+
 # 既存ファイル/ディレクトリはそのまま
 RewriteCond %{REQUEST_FILENAME} -f [OR]
 RewriteCond %{REQUEST_FILENAME} -d

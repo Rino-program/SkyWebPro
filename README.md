@@ -93,8 +93,31 @@ npm test
 XServerプロキシ経由の画像アップロードでは、送信前にサーバー側で自動最適化します。
 
 - 4000x4000 を超える画像は、アスペクト比を維持したまま縮小します
-- 2MB を超える画像は、JPEG に再エンコードして 2MB 以下を目指します
+- 2MB を超える画像は、形式に応じて JPEG/PNG/WebP に再エンコードして 2MB 以下を目指します
+- 再エンコード前に EXIF の向き情報を反映し、スマホ写真の回転ずれを防ぎます
+- 再エンコードした場合は保存後の実寸を `X-Skyproxy-Image-Width/Height` で返し、投稿の `aspectRatio` に使用します
+- PNG/WebP/GIF は透過を保つ形式で再エンコードします（GDが対応している場合。ICCカラープロファイルは保持されません）
+- 2MB を超えるアニメーションGIF/WebPは、アニメーションを維持できないためエラーにします
 - 直通モードでは既存の Bluesky 直通送信をそのまま使います
+- アバター・バナーは 1MB までです（WebP/HEICなどはJPEGへ自動変換、最終的な形式はPNG/JPEG）
+
+### YouTube埋め込み
+
+投稿本文にYouTubeリンク（`youtube.com/watch?v=...` / `youtu.be/...` / `shorts` / `live` / `embed`）が含まれる場合、投稿内で最初に現れるYouTube動画を投稿本文の下に埋め込み表示します（`youtube-nocookie.com` 使用）。
+
+### 動画投稿
+
+Bluesky公式の動画サービス（`app.bsky.video.startUpload` → `uploadPart` → `finishUpload`）で処理してから投稿します。
+
+- MP4のみ対応、アプリ側の上限は 50MB
+- プロキシモード・直通モードのどちらでも投稿できます
+- 1日の動画投稿数・容量はBluesky側の制限に従います
+
+### サーバー要件
+
+- PHP の GD 拡張が必要です（JPEG/PNG/WebPの再エンコードに使用）
+- スマホ写真の回転補正には `exif` 拡張を推奨します（無い場合は比率のみ合わせます）
+- `xserver-skyproxy/.user.ini` で受信サイズ・メモリ上限を緩和しています（ホストが `.user.ini` を無視する場合はサーバー設定を確認してください）
 
 ## 既知事項
 

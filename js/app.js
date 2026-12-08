@@ -34,6 +34,14 @@ const QUICK_NOTE_LIST_KEY = C.QUICK_NOTE_LIST_KEY || 'skywebpro_quick_note_list_
 const THEME_KEY = C.THEME_KEY || 'skywebpro_theme_v1';
 const APP_MAX_IMAGE_BYTES = Number(C.APP_MAX_IMAGE_BYTES || 2000000);
 const APP_MAX_VIDEO_BYTES = Number(C.APP_MAX_VIDEO_BYTES || 50000000);
+const SUPPORTED_VIDEO_MIME_TYPE = 'video/mp4';
+let composePreviewUrls = new Map();
+let quickPreviewUrls = new Map();
+let composeDragIndex = -1;
+let quickDragIndex = -1;
+let uploadAbortController = null;
+let avatarPreviewUrl = '';
+let bannerPreviewUrl = '';
 const RIGHT_PANEL_PREFS_KEY = C.RIGHT_PANEL_PREFS_KEY || 'skywebpro_right_panel_prefs_v1';
 const POST_HISTORY_KEY = C.POST_HISTORY_KEY || 'skywebpro_post_history_v1';
 const SEARCH_HISTORY_KEY = C.SEARCH_HISTORY_KEY || 'skywebpro_search_history_v1';
@@ -841,21 +849,57 @@ function scheduleAutoTranslations(root = document) {
   });
 }
 
+function markVideoError(video) {
+  video?.setAttribute('data-video-error', '1');
+  const wrap = video?.closest?.('.post-video-wrap');
+  wrap?.querySelector('.post-video-error')?.classList.remove('hidden');
+  try { video?._skyHls?.destroy(); } catch {}
+  if (video) video._skyHls = null;
+}
+
 function mountHlsVideos(root = document) {
   root.querySelectorAll?.('video[data-hls-src]').forEach(video => {
     if (video.dataset.hlsMounted === '1') return;
     const src = video.dataset.hlsSrc;
-    if (video.canPlayType('application/vnd.apple.mpegurl')) {
-      video.src = src;
-    } else if (window.Hls?.isSupported()) {
-      const hls = new window.Hls();
+    if (!src) return;
+    video.dataset.hlsMounted = '1';
+
+    // hls.js を優先する。Chromium系は canPlayType('application/vnd.apple.mpegurl') が
+    // 'maybe' を返しても実際にはHLSを再生できないことがある。
+    if (window.Hls?.isSupported()) {
+      const Hls = window.Hls;
+      const hls = new Hls({ enableWorker: true });
+      video._skyHls = hls;
+      let networkRetries = 0;
+      let mediaRetries = 0;
+      hls.on(Hls.Events.ERROR, (_event, data) => {
+        if (data) video.dataset.hlsError = `${data.type || ''}:${data.details || ''}`;
+        if (!data?.fatal) return;
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetries < 3) {
+          networkRetries += 1;
+          setTimeout(() => {
+            try { hls.startLoad(); } catch { markVideoError(video); }
+          }, 600 * networkRetries);
+          return;
+        }
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 2) {
+          mediaRetries += 1;
+          try { hls.recoverMediaError(); return; } catch {}
+        }
+        markVideoError(video);
+      });
       hls.loadSource(src);
       hls.attachMedia(video);
-      video._skyHls = hls;
-    } else {
-      video.setAttribute('data-video-error', '1');
+      return;
     }
-    video.dataset.hlsMounted = '1';
+
+    if (video.canPlayType('application/vnd.apple.mpegurl')) {
+      video.addEventListener('error', () => markVideoError(video), { once: true });
+      video.src = src;
+      return;
+    }
+
+    markVideoError(video);
   });
 }
 
@@ -1228,10 +1272,11 @@ function showErrorToast(err, fallback = '処理に失敗しました') {
 
 function backupFailedPostToDraft(text, imageCount = 0, meta = '') {
   const body = String(text || '').trim();
-  if (!body) return false;
+  if (!body && imageCount <= 0) return false;
+  const base = body || '[画像のみの投稿]';
   const imageNote = imageCount > 0 ? `\n\n[メモ] 画像 ${imageCount} 枚は再添付が必要です。` : '';
   const metaNote = meta ? `\n\n[メモ] ${meta}` : '';
-  saveDraft(`${body}${imageNote}${metaNote}`);
+  saveDraft(`${base}${imageNote}${metaNote}`);
   return true;
 }
 
@@ -1565,6 +1610,8 @@ async function init() {
   initLoadMoreObserver();
   initVirtualFeedRendering();
   bindAll();
+  mountHlsVideos(document);
+  scheduleAutoTranslations(document);
   registerServiceWorker();
 }
 
@@ -3346,22 +3393,77 @@ function syncReplyTemplateUi() {
   setReplyTemplate(getReplyTemplate());
 }
 
+function isSupportedVideoFile(file) {
+  const type = String(file?.type || '').toLowerCase();
+  if (type === SUPPORTED_VIDEO_MIME_TYPE) return true;
+  return type === '' && /\.mp4$/i.test(String(file?.name || ''));
+}
+
+// 選択時点ではPNG/JPEGのサイズだけ先に確認する。
+// WebP/HEICなどは保存時にJPEGへ変換してから検証する。
+function validateProfileImageSelection(file, label) {
+  if (!file) return;
+  if (!PROFILE_IMAGE_MIME_TYPES.includes(String(file.type || '').toLowerCase())) return;
+  if (file.size > PROFILE_IMAGE_MAX_BYTES) {
+    throw new Error(`${label}は1MB以下にしてください（現在 ${(file.size / 1024 / 1024).toFixed(2)}MB）。`);
+  }
+}
+
 function handleImageSelect(e) {
   const files = Array.from(e.target.files);
-  const rem = 4 - S.pendingImgs.length;
-  const validImages = files.filter(f => f.type.startsWith('image/') || f.type.startsWith('video/'));
+  e.target.value = '';
+  addComposeFiles(files);
+}
+
+function addComposeFiles(files) {
+  if (!files.length) return;
   const isProxyMode = getSafeConnectionConfig().mode === 'proxy';
-  const sizeOk = isProxyMode ? validImages : validImages.filter(f => f.size <= (f.type.startsWith('video/') ? APP_MAX_VIDEO_BYTES : APP_MAX_IMAGE_BYTES));
-  const rejected = isProxyMode ? 0 : validImages.length - sizeOk.length;
-  if (validImages.some(f => f.type.startsWith('video/')) && validImages.length > 1) {
-    showToast('動画投稿は1ファイルのみです。', 'info');
+  const videos = files.filter(f => f.type.startsWith('video/'));
+  const images = files.filter(f => f.type.startsWith('image/'));
+
+  if (videos.length) {
+    if (images.length) {
+      showToast('動画と画像は同時に投稿できません。', 'error');
+      return;
+    }
+    if (S.pendingImgs.length) {
+      showToast('動画を選ぶ前に、選択中の画像を削除してください。', 'error');
+      return;
+    }
+    if (videos.length > 1) showToast('動画投稿は1ファイルのみです。', 'info');
+    const video = videos[0];
+    if (!isSupportedVideoFile(video)) {
+      showToast('動画はMP4形式のみ対応しています。', 'error');
+      return;
+    }
+    if (video.size > APP_MAX_VIDEO_BYTES) {
+      showToast(`動画サイズが大きすぎます（最大 ${formatBytes(APP_MAX_VIDEO_BYTES)}）`, 'error');
+      return;
+    }
+    S.pendingImgs = [video];
+    S.failedImageIndexes = [];
+    renderPreviews();
+    refreshRightStats();
+    return;
   }
-  S.pendingImgs.push(...sizeOk.slice(0, rem).filter((file, index) => !file.type.startsWith('video/') || index === 0));
+
+  if (S.pendingImgs.some(f => f.type.startsWith('video/'))) {
+    showToast('動画と画像は同時に投稿できません。動画を削除してください。', 'error');
+    return;
+  }
+
+  const rem = 4 - S.pendingImgs.length;
+  if (rem <= 0) {
+    showToast('画像は最大4枚です。', 'info');
+    return;
+  }
+  const sizeOk = isProxyMode ? images : images.filter(f => f.size <= APP_MAX_IMAGE_BYTES);
+  const rejected = isProxyMode ? 0 : images.length - sizeOk.length;
+  S.pendingImgs.push(...sizeOk.slice(0, rem));
   if (rejected > 0) showToast(`2MBを超える画像を ${rejected} 枚除外しました`, 'info');
-  if (sizeOk.length > rem) showToast(`画像は最大4枚です。${Math.max(0,rem)}枚追加しました。`, 'info');
+  if (sizeOk.length > rem) showToast(`画像は最大4枚です。${Math.max(0, rem)}枚追加しました。`, 'info');
   renderPreviews();
   refreshRightStats();
-  e.target.value = '';
 }
 
 function handleComposeImagePaste(e) {
@@ -3374,30 +3476,72 @@ function handleComposeImagePaste(e) {
   if (!images.length) return;
 
   e.preventDefault();
-  const rem = 4 - S.pendingImgs.length;
-  const isProxyMode = getSafeConnectionConfig().mode === 'proxy';
-  const sizeOk = isProxyMode ? images : images.filter(f => f.size <= APP_MAX_IMAGE_BYTES);
-  const rejected = isProxyMode ? 0 : images.length - sizeOk.length;
-  S.pendingImgs.push(...sizeOk.slice(0, rem));
-
-  if (rejected > 0) showToast(`2MBを超える画像を ${rejected} 枚除外しました`, 'info');
-  if (sizeOk.length > rem) showToast(`画像は最大4枚です。${Math.max(0, rem)}枚追加しました。`, 'info');
-  renderPreviews();
-  refreshRightStats();
+  addComposeFiles(images);
 }
 
 function handleQuickImageSelect(e) {
   const files = Array.from(e.target.files);
+  e.target.value = '';
+  addQuickFiles(files);
+}
+
+function addQuickFiles(files) {
+  if (!files.length) return;
   const rem = 4 - S.quickPendingImgs.length;
+  if (files.some(f => f.type.startsWith('video/'))) {
+    showToast('クイック投稿は画像のみ対応です。', 'info');
+  }
   const validImages = files.filter(f => f.type.startsWith('image/'));
   const isProxyMode = getSafeConnectionConfig().mode === 'proxy';
   const sizeOk = isProxyMode ? validImages : validImages.filter(f => f.size <= APP_MAX_IMAGE_BYTES);
   const rejected = isProxyMode ? 0 : validImages.length - sizeOk.length;
   S.quickPendingImgs.push(...sizeOk.slice(0, rem));
   if (rejected > 0) showToast(`2MBを超える画像を ${rejected} 枚除外しました`, 'info');
-  if (sizeOk.length > rem) showToast(`画像は最大4枚です。${Math.max(0,rem)}枚追加しました。`, 'info');
+  if (sizeOk.length > rem) showToast(`画像は最大4枚です。${Math.max(0, rem)}枚追加しました。`, 'info');
   renderQuickPreviews();
-  e.target.value = '';
+}
+
+function hasDraggedFiles(e) {
+  return Array.from(e.dataTransfer?.types || []).includes('Files');
+}
+
+function bindFileDropZone(element, handler) {
+  if (!element) return;
+  let depth = 0;
+  element.addEventListener('dragenter', e => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    depth += 1;
+    element.classList.add('drag-active');
+  });
+  element.addEventListener('dragover', e => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  });
+  element.addEventListener('dragleave', () => {
+    depth = Math.max(0, depth - 1);
+    if (depth === 0) element.classList.remove('drag-active');
+  });
+  element.addEventListener('drop', e => {
+    const files = Array.from(e.dataTransfer?.files || []);
+    if (!files.length) return;
+    e.preventDefault();
+    depth = 0;
+    element.classList.remove('drag-active');
+    handler(files);
+  });
+}
+
+function handleQuickImagePaste(e) {
+  const items = Array.from(e.clipboardData?.items || []);
+  const images = items
+    .filter(item => item && item.kind === 'file' && String(item.type || '').startsWith('image/'))
+    .map(item => item.getAsFile())
+    .filter(Boolean);
+  if (!images.length) return;
+  e.preventDefault();
+  addQuickFiles(images);
 }
 
 function formatBytes(bytes) {
@@ -3418,81 +3562,274 @@ function renderImageAssist(target) {
     textEl.textContent = '画像未選択';
     return;
   }
+  if (imgs.length === 1 && imgs[0].type.startsWith('video/')) {
+    box.classList.remove('hidden');
+    textEl.textContent = `動画 1本 ・ ${formatBytes(imgs[0].size)} ・ MP4 ・ 上限 ${formatBytes(APP_MAX_VIDEO_BYTES)}`;
+    return;
+  }
   const total = imgs.reduce((sum, f) => sum + Number(f.size || 0), 0);
   const max = imgs.reduce((m, f) => Math.max(m, Number(f.size || 0)), 0);
   const remain = Math.max(0, 4 - imgs.length);
+  const isProxyMode = getSafeConnectionConfig().mode === 'proxy';
   box.classList.remove('hidden');
-  textEl.textContent = `枚数 ${imgs.length}/4 ・ 合計 ${formatBytes(total)} ・ 最大 ${formatBytes(max)} ・ 残り ${remain} 枚`;
+  textEl.textContent = `枚数 ${imgs.length}/4 ・ 合計 ${formatBytes(total)} ・ 最大 ${formatBytes(max)} ・ 残り ${remain} 枚${isProxyMode ? ' ・ 2MB超は自動圧縮' : ''}`;
 }
 
-function renderPreviews() {
+function readComposePreviewAlts() {
+  return Array.from(document.querySelectorAll('#image-preview-area .preview-alt')).map(el => el.value);
+}
+
+function showUploadStatus(text) {
+  const box = document.getElementById('upload-status');
+  const label = document.getElementById('upload-status-text');
+  if (!box || !label) return;
+  label.textContent = text;
+  box.classList.remove('hidden');
+}
+
+function hideUploadStatus() {
+  const box = document.getElementById('upload-status');
+  const label = document.getElementById('upload-status-text');
+  box?.classList.add('hidden');
+  if (label) label.textContent = '';
+}
+
+function handleUploadProgress(p) {
+  if (!p) return;
+  if (p.phase === 'preparing') showUploadStatus(`画像を準備中… (${p.index}/${p.total})`);
+  else if (p.phase === 'uploading') showUploadStatus(`画像をアップロード中… (${p.index}/${p.total})`);
+  else if (p.phase === 'video-upload') {
+    showUploadStatus(p.part ? `動画をアップロード中… (${p.part}/${p.parts})` : '動画をアップロード中…');
+  } else if (p.phase === 'video-processing') {
+    const progress = Number(p.progress);
+    showUploadStatus(`動画を変換中…${Number.isFinite(progress) && progress > 0 ? ` (${progress}%)` : ''}`);
+  }
+}
+
+function ensurePreviewUrls(files, cache) {
+  files.forEach(file => {
+    if (!cache.has(file)) cache.set(file, URL.createObjectURL(file));
+  });
+  return cache;
+}
+
+function prunePreviewUrls(files, cache) {
+  const keep = new Set(files);
+  const removed = [];
+  cache.forEach((url, file) => {
+    if (!keep.has(file)) {
+      removed.push(url);
+      cache.delete(file);
+    }
+  });
+  // 画像の読み込み中に revoke するとコンソールエラーになるため少し遅らせる
+  if (removed.length) setTimeout(() => removed.forEach(url => URL.revokeObjectURL(url)), 1000);
+  return cache;
+}
+
+function moveComposeMedia(from, to) {
+  if (!Number.isInteger(from) || !Number.isInteger(to) || from === to) return;
+  if (from < 0 || to < 0 || from >= S.pendingImgs.length || to >= S.pendingImgs.length) return;
+  const alts = readComposePreviewAlts();
+  const [file] = S.pendingImgs.splice(from, 1);
+  S.pendingImgs.splice(to, 0, file);
+  const [alt] = alts.splice(from, 1);
+  alts.splice(to, 0, alt);
+  S.failedImageIndexes = S.failedImageIndexes.map(idx => {
+    if (idx === from) return to;
+    if (from < to && idx > from && idx <= to) return idx - 1;
+    if (to < from && idx >= to && idx < from) return idx + 1;
+    return idx;
+  });
+  renderPreviews(alts);
+  refreshRightStats();
+}
+
+function renderPreviews(altsOverride = null) {
   const area = document.getElementById('image-preview-area');
+  const prevAlts = altsOverride || readComposePreviewAlts();
+  ensurePreviewUrls(S.pendingImgs, composePreviewUrls);
+  composeDragIndex = -1;
   if (!S.pendingImgs.length) {
     area.classList.add('hidden');
     area.innerHTML = '';
+    prunePreviewUrls([], composePreviewUrls);
     renderImageAssist('main');
     return;
   }
   area.classList.remove('hidden');
-  area.innerHTML = S.pendingImgs.map((f, i) => `
-    <div class="preview-thumb">
-      ${f.type.startsWith('video/') ? `<video src="${URL.createObjectURL(f)}" controls muted></video>` : `<img src="${URL.createObjectURL(f)}" alt=""/>`}
-      <input class="preview-alt" data-alt-index="${i}" maxlength="1000" placeholder="ALT（任意）"/>
-      ${S.failedImageIndexes.includes(i) ? `<button class="preview-retry" data-retry-image="${i}" type="button">再試行</button>` : ''}
-      <button class="preview-rm" data-i="${i}">✕</button>
-    </div>`).join('');
+  const total = S.pendingImgs.length;
+  area.innerHTML = S.pendingImgs.map((f, i) => {
+    const url = composePreviewUrls.get(f);
+    const isVideo = f.type.startsWith('video/');
+    const media = isVideo
+      ? `<video src="${url}" controls muted playsinline></video>`
+      : `<img src="${url}" alt=""/>`;
+    const moveButtons = total > 1 ? `
+      <button class="preview-move prev" data-move-index="${i}" data-move-dir="-1" type="button" aria-label="前へ移動" ${i === 0 ? 'disabled' : ''}>‹</button>
+      <button class="preview-move next" data-move-index="${i}" data-move-dir="1" type="button" aria-label="後ろへ移動" ${i === total - 1 ? 'disabled' : ''}>›</button>` : '';
+    return `
+    <div class="preview-thumb" data-thumb-index="${i}">
+      <div class="preview-media${isVideo ? ' has-video' : ''}" draggable="true" data-drag-index="${i}">
+        ${media}
+        ${S.failedImageIndexes.includes(i) ? `<button class="preview-retry" data-retry-image="${i}" type="button">再試行</button>` : ''}
+        ${moveButtons}
+      </div>
+      <input class="preview-alt" data-alt-index="${i}" maxlength="1000" placeholder="ALT（任意）" aria-label="添付${i + 1}のALTテキスト" value="${escapeHtml(prevAlts[i] || '')}"/>
+      <button class="preview-rm" data-i="${i}" type="button" aria-label="添付${i + 1}を削除">✕</button>
+    </div>`;
+  }).join('');
+  prunePreviewUrls(S.pendingImgs, composePreviewUrls);
   area.querySelectorAll('.preview-retry').forEach(b => b.addEventListener('click', () => {
     S.failedImageIndexes = [Number(b.dataset.retryImage)];
     handlePost();
   }));
   area.querySelectorAll('.preview-rm').forEach(b => b.addEventListener('click', () => {
-    S.pendingImgs.splice(+b.dataset.i, 1);
-    S.failedImageIndexes = S.failedImageIndexes.filter(index => index !== +b.dataset.i).map(index => index > +b.dataset.i ? index - 1 : index);
-    renderPreviews();
+    const index = Number(b.dataset.i);
+    const alts = readComposePreviewAlts();
+    alts.splice(index, 1);
+    S.pendingImgs.splice(index, 1);
+    S.failedImageIndexes = S.failedImageIndexes.filter(i => i !== index).map(i => i > index ? i - 1 : i);
+    renderPreviews(alts);
     refreshRightStats();
   }));
+  area.querySelectorAll('.preview-move').forEach(b => b.addEventListener('click', () => {
+    const index = Number(b.dataset.moveIndex);
+    moveComposeMedia(index, index + Number(b.dataset.moveDir));
+  }));
+  area.querySelectorAll('.preview-media[draggable="true"]').forEach(el => {
+    el.addEventListener('dragstart', e => {
+      composeDragIndex = Number(el.dataset.dragIndex);
+      e.dataTransfer.effectAllowed = 'move';
+      try { e.dataTransfer.setData('text/plain', String(composeDragIndex)); } catch {}
+      el.closest('.preview-thumb')?.classList.add('dragging');
+    });
+    el.addEventListener('dragend', () => {
+      composeDragIndex = -1;
+      area.querySelectorAll('.preview-thumb').forEach(t => t.classList.remove('drag-over', 'dragging'));
+    });
+  });
+  area.querySelectorAll('.preview-thumb').forEach(thumb => {
+    thumb.addEventListener('dragover', e => {
+      if (composeDragIndex < 0) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      thumb.classList.add('drag-over');
+    });
+    thumb.addEventListener('dragleave', () => thumb.classList.remove('drag-over'));
+    thumb.addEventListener('drop', e => {
+      if (composeDragIndex < 0) return;
+      e.preventDefault();
+      const from = composeDragIndex;
+      const to = Number(thumb.dataset.thumbIndex);
+      composeDragIndex = -1;
+      area.querySelectorAll('.preview-thumb').forEach(t => t.classList.remove('drag-over', 'dragging'));
+      moveComposeMedia(from, to);
+    });
+  });
   renderImageAssist('main');
+}
+
+function moveQuickMedia(from, to) {
+  if (!Number.isInteger(from) || !Number.isInteger(to) || from === to) return;
+  if (from < 0 || to < 0 || from >= S.quickPendingImgs.length || to >= S.quickPendingImgs.length) return;
+  const [file] = S.quickPendingImgs.splice(from, 1);
+  S.quickPendingImgs.splice(to, 0, file);
+  renderQuickPreviews();
 }
 
 function renderQuickPreviews() {
   const area = document.getElementById('quick-post-preview');
   if (!area) return;
+  ensurePreviewUrls(S.quickPendingImgs, quickPreviewUrls);
+  quickDragIndex = -1;
   if (!S.quickPendingImgs.length) {
     area.classList.add('hidden');
     area.innerHTML = '';
+    prunePreviewUrls([], quickPreviewUrls);
     renderImageAssist('quick');
     return;
   }
   area.classList.remove('hidden');
-  area.innerHTML = S.quickPendingImgs.map((f, i) => `
-    <div class="preview-thumb">
-      <img src="${URL.createObjectURL(f)}" alt=""/>
-      <button class="preview-rm" data-qi="${i}">✕</button>
-    </div>`).join('');
+  const total = S.quickPendingImgs.length;
+  area.innerHTML = S.quickPendingImgs.map((f, i) => {
+    const url = quickPreviewUrls.get(f);
+    const moveButtons = total > 1 ? `
+      <button class="preview-move prev" data-qmove-index="${i}" data-qmove-dir="-1" type="button" aria-label="前へ移動" ${i === 0 ? 'disabled' : ''}>‹</button>
+      <button class="preview-move next" data-qmove-index="${i}" data-qmove-dir="1" type="button" aria-label="後ろへ移動" ${i === total - 1 ? 'disabled' : ''}>›</button>` : '';
+    return `
+    <div class="preview-thumb" data-qthumb-index="${i}">
+      <div class="preview-media" draggable="true" data-qdrag-index="${i}">
+        <img src="${url}" alt=""/>
+        ${moveButtons}
+      </div>
+      <button class="preview-rm" data-qi="${i}" type="button" aria-label="添付${i + 1}を削除">✕</button>
+    </div>`;
+  }).join('');
+  prunePreviewUrls(S.quickPendingImgs, quickPreviewUrls);
   area.querySelectorAll('.preview-rm').forEach(b => b.addEventListener('click', () => {
     S.quickPendingImgs.splice(+b.dataset.qi, 1);
     renderQuickPreviews();
   }));
+  area.querySelectorAll('.preview-move').forEach(b => b.addEventListener('click', () => {
+    const index = Number(b.dataset.qmoveIndex);
+    moveQuickMedia(index, index + Number(b.dataset.qmoveDir));
+  }));
+  area.querySelectorAll('.preview-media[draggable="true"]').forEach(el => {
+    el.addEventListener('dragstart', e => {
+      quickDragIndex = Number(el.dataset.qdragIndex);
+      e.dataTransfer.effectAllowed = 'move';
+      try { e.dataTransfer.setData('text/plain', String(quickDragIndex)); } catch {}
+      el.closest('.preview-thumb')?.classList.add('dragging');
+    });
+    el.addEventListener('dragend', () => {
+      quickDragIndex = -1;
+      area.querySelectorAll('.preview-thumb').forEach(t => t.classList.remove('drag-over', 'dragging'));
+    });
+  });
+  area.querySelectorAll('.preview-thumb').forEach(thumb => {
+    thumb.addEventListener('dragover', e => {
+      if (quickDragIndex < 0) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      thumb.classList.add('drag-over');
+    });
+    thumb.addEventListener('dragleave', () => thumb.classList.remove('drag-over'));
+    thumb.addEventListener('drop', e => {
+      if (quickDragIndex < 0) return;
+      e.preventDefault();
+      const from = quickDragIndex;
+      const to = Number(thumb.dataset.qthumbIndex);
+      quickDragIndex = -1;
+      area.querySelectorAll('.preview-thumb').forEach(t => t.classList.remove('drag-over', 'dragging'));
+      moveQuickMedia(from, to);
+    });
+  });
   renderImageAssist('quick');
 }
 
-function setReply(uri, cid, handle) {
-  S.replyTarget = { uri, cid, rootUri: uri, rootCid: cid, handle };
+function setReply(uri, cid, handle, rootUri = '', rootCid = '') {
+  const target = {
+    uri,
+    cid,
+    rootUri: String(rootUri || uri),
+    rootCid: String(rootCid || cid),
+    handle,
+  };
+  S.replyTarget = target;
   document.getElementById('reply-ctx').classList.remove('hidden');
   document.getElementById('reply-to-text').textContent = `@${handle} への返信`;
   document.getElementById('compose-text').focus();
-  // depth=15に変更してスレッド全体を取得し、root情報を確実に更新する
-  withAuth(() => apiGetPostThread(uri, 15)).then(d => {
-    const thread = d.thread;
-    // スレッドの根ツイートを取得（深いリプライの場合）
-    let root = thread?.post;
-    if (thread?.root?.post) root = thread.root.post;
-    if (root && (root.uri !== uri || root.cid !== cid)) {
-      S.replyTarget.rootUri = root.uri;
-      S.replyTarget.rootCid = root.cid;
-    }
 
-  }).catch(() => {});
+  // 記録済みの root を初期値にしつつ、壊れた返信（root=parent）でも
+  // 正しいルートまで遡れるよう非同期で検証する。投稿時に完了を待つ。
+  target.resolvePromise = apiResolveThreadRootRef(uri, cid)
+    .then(root => {
+      if (S.replyTarget !== target || !root?.uri || !root?.cid) return;
+      target.rootUri = root.uri;
+      target.rootCid = root.cid;
+    })
+    .catch(() => {});
 }
 
 function getPendingMedia() {
@@ -3541,10 +3878,24 @@ async function handlePost() {
   const restriction = document.getElementById('reply-restriction').value;
   if (!text && !S.pendingImgs.length) { showToast('テキストまたは画像を入力してください', 'error'); return; }
   if ([...text].length > POST_TEXT_MAX_CHARS) { showToast(`${POST_TEXT_MAX_CHARS}文字以内にしてください`, 'error'); return; }
+  const hasMedia = S.pendingImgs.length > 0;
+  const hasVideo = S.pendingImgs.some(f => String(f.type || '').startsWith('video/'));
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  uploadAbortController = controller;
+  if (hasMedia) showUploadStatus(hasVideo ? '動画を準備しています…' : '画像を準備しています…');
   setLoading(btn, true);
   try {
+    const replyTarget = S.replyTarget;
+    if (replyTarget?.resolvePromise) {
+      if (hasMedia) showUploadStatus('返信先を確認しています…');
+      await replyTarget.resolvePromise;
+      if (S.replyTarget !== replyTarget) return;
+    }
     const media = getPendingMedia();
-    await withAuth(() => apiPost(text, media, S.replyTarget, restriction));
+    await withAuth(() => apiPost(text, media, replyTarget, restriction, null, null, {
+      signal: controller?.signal,
+      onProgress: handleUploadProgress,
+    }));
     logPostActivity(text, S.pendingImgs.length);
     clearFetchCache('home::');
     clearFetchCache('profile::');
@@ -3556,22 +3907,41 @@ async function handlePost() {
     if (S.tab === 'profile') reloadTab('profile');
     refreshRightStats();
   } catch(e) {
+    if (e?.name === 'AbortError' || e?.code === 'UPLOAD_CANCELLED') {
+      showToast('アップロードをキャンセルしました', 'info');
+      return;
+    }
     if (e?.code === 'IMAGE_UPLOAD_PARTIAL_FAILURE') {
         S.failedImageIndexes = (e.failedUploads || []).map(item => Number(item.index)).filter(Number.isInteger);
         const count = Array.isArray(e.failedUploads) ? e.failedUploads.length : 1;
+        const reason = (e.failedUploads || []).map(item => String(item?.reason || '')).find(Boolean);
         renderPreviews();
-        showToast(`画像 ${count} 枚のアップロードに失敗しました。赤い再試行ボタンを押してください。`, 'error');
+        if (reason) showToast(`画像アップロードに失敗しました: ${reason}`, 'error', 4200);
+        else showToast(`画像 ${count} 枚のアップロードに失敗しました。赤い再試行ボタンを押してください。`, 'error');
         return;
     }
     if (isOfflineLikeError(e)) {
+      if (S.pendingImgs.length) {
+        showToast('オフラインでは画像・動画付き投稿をキューに保存できません。接続後に再試行してください。', 'error', 4200);
+        return;
+      }
       enqueuePost({ text, restriction, replyTarget: S.replyTarget || null, source: 'compose' });
       showToast('オフラインのため投稿をキューに保存しました。オンライン復帰後に自動送信します。', 'info', 2600);
       return;
     }
     const backedUp = backupFailedPostToDraft(text, S.pendingImgs.length, '投稿失敗時の自動退避');
-    showErrorToast(e, backedUp ? '投稿に失敗したため、本文を下書きに保存しました。' : '投稿に失敗しました。');
+    const backupMessage = backedUp
+      ? (S.pendingImgs.length
+        ? '投稿に失敗したため下書きに保存しました。画像・動画は再添付が必要です。'
+        : '投稿に失敗したため、本文を下書きに保存しました。')
+      : '投稿に失敗しました。';
+    showErrorToast(e, backupMessage);
   }
-  finally { setLoading(btn, false); }
+  finally {
+    uploadAbortController = null;
+    hideUploadStatus();
+    setLoading(btn, false);
+  }
 }
 
 function updateQuickPostCount() {
@@ -3630,12 +4000,21 @@ async function handleQuickPost() {
       return;
     }
     if (isOfflineLikeError(e)) {
+      if (S.quickPendingImgs.length) {
+        showToast('オフラインでは画像付き投稿をキューに保存できません。接続後に再試行してください。', 'error', 4200);
+        return;
+      }
       enqueuePost({ text, restriction, replyTarget: null, source: 'quick' });
       showToast('オフラインのため投稿をキューに保存しました。オンライン復帰後に自動送信します。', 'info', 2600);
       return;
     }
     const backedUp = backupFailedPostToDraft(text, S.quickPendingImgs.length, 'クイック投稿失敗時の自動退避');
-    showErrorToast(e, backedUp ? '投稿に失敗したため、本文を下書きに保存しました。' : '投稿に失敗しました。');
+    const backupMessage = backedUp
+      ? (S.quickPendingImgs.length
+        ? '投稿に失敗したため下書きに保存しました。画像は再添付が必要です。'
+        : '投稿に失敗したため、本文を下書きに保存しました。')
+      : '投稿に失敗しました。';
+    showErrorToast(e, backupMessage);
   } finally {
     setLoading(btn, false);
   }
@@ -3770,6 +4149,10 @@ async function handleQuotePost(btn) {
 
 // 下書き
 function saveDraftAndClear() {
+  if (S.pendingImgs.length) {
+    showToast('画像・動画付きの下書き保存は未対応です。投稿するか添付を外してください。', 'error', 4200);
+    return;
+  }
   const text = document.getElementById('compose-text').value.trim();
   if (!text) { showToast('テキストを入力してください', 'error'); return; }
   saveDraft(text);
@@ -4371,6 +4754,7 @@ function bindAll() {
   document.getElementById('compose-text').addEventListener('input', renderComposeHashtagSuggestions);
   document.getElementById('compose-text').addEventListener('input', cacheComposeState);
   document.getElementById('compose-text').addEventListener('paste', handleComposeImagePaste);
+  bindFileDropZone(document.getElementById('compose-area'), addComposeFiles);
   document.getElementById('reply-restriction').addEventListener('change', e => {
     cacheComposeState();
     setReplyTemplate(e.target.value);
@@ -4386,6 +4770,11 @@ function bindAll() {
   document.getElementById('image-input').addEventListener('change', handleImageSelect);
   document.getElementById('quick-post-image-input')?.addEventListener('change', handleQuickImageSelect);
   document.getElementById('post-btn').addEventListener('click', handlePost);
+  document.getElementById('upload-cancel-btn')?.addEventListener('click', () => {
+    if (!uploadAbortController) return;
+    uploadAbortController.abort();
+    showUploadStatus('キャンセルしています…');
+  });
   document.getElementById('cancel-reply-btn').addEventListener('click', cancelReply);
   document.getElementById('save-draft-btn').addEventListener('click', saveDraftAndClear);
   document.getElementById('drafts-btn').addEventListener('click', toggleDrafts);
@@ -4400,6 +4789,8 @@ function bindAll() {
   document.getElementById('quick-post-submit')?.addEventListener('click', handleQuickPost);
   document.getElementById('quick-post-text')?.addEventListener('input', updateQuickPostCount);
   document.getElementById('quick-post-text')?.addEventListener('keydown', e => { if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') handleQuickPost(); });
+  document.getElementById('quick-post-text')?.addEventListener('paste', handleQuickImagePaste);
+  bindFileDropZone(document.getElementById('quick-post-modal'), addQuickFiles);
   document.getElementById('quick-post-modal')?.addEventListener('click', e => { if (e.target === e.currentTarget) closeQuickPostModal(); });
 
   // 右側独自機能: クイックメモ
@@ -4522,10 +4913,28 @@ function bindAll() {
   // プロフィール編集
   document.getElementById('profile-save-btn').addEventListener('click', handleProfileSave);
   document.getElementById('edit-avatar-file')?.addEventListener('change', e => {
-    const f = e.target.files[0]; if (f) document.getElementById('prof-avatar-img').src = URL.createObjectURL(f);
+    const f = e.target.files[0];
+    if (!f) return;
+    try { validateProfileImageSelection(f, 'アバター画像'); } catch (err) {
+      showToast(err.message, 'error');
+      e.target.value = '';
+      return;
+    }
+    if (avatarPreviewUrl) URL.revokeObjectURL(avatarPreviewUrl);
+    avatarPreviewUrl = URL.createObjectURL(f);
+    document.getElementById('prof-avatar-img').src = avatarPreviewUrl;
   });
   document.getElementById('edit-banner-file')?.addEventListener('change', e => {
-    const f = e.target.files[0]; if (f) document.getElementById('prof-banner-img').style.backgroundImage = `url(${URL.createObjectURL(f)})`;
+    const f = e.target.files[0];
+    if (!f) return;
+    try { validateProfileImageSelection(f, 'バナー画像'); } catch (err) {
+      showToast(err.message, 'error');
+      e.target.value = '';
+      return;
+    }
+    if (bannerPreviewUrl) URL.revokeObjectURL(bannerPreviewUrl);
+    bannerPreviewUrl = URL.createObjectURL(f);
+    document.getElementById('prof-banner-img').style.backgroundImage = `url(${bannerPreviewUrl})`;
   });
 
   // 他人プロフィールパネルの閉じる
@@ -5029,7 +5438,13 @@ async function handleDelegatedClick(e) {
   // 返信ボタン
   const replyBtn = e.target.closest('.reply-btn');
   if (replyBtn) {
-    setReply(replyBtn.dataset.uri, replyBtn.dataset.cid, replyBtn.dataset.handle);
+    setReply(
+      replyBtn.dataset.uri,
+      replyBtn.dataset.cid,
+      replyBtn.dataset.handle,
+      replyBtn.dataset.rootUri,
+      replyBtn.dataset.rootCid
+    );
     document.getElementById('compose-area').scrollIntoView({ behavior: 'smooth' });
     return;
   }

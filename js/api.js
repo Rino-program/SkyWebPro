@@ -10,6 +10,9 @@
 
 const DIRECT_BSKY_PUB = 'https://bsky.social/xrpc';
 const DIRECT_BSKY_CHAT = 'https://api.bsky.chat/xrpc';
+const DIRECT_BSKY_VIDEO = 'https://video.bsky.app/xrpc';
+const VIDEO_JOB_POLL_MS = 2000;
+const VIDEO_JOB_TIMEOUT_MS = 300000;
 const CONNECTION_MODE_KEY = 'skywebpro_connection_mode_v1';
 const CONNECTION_PROXY_BASE_KEY = 'skywebpro_connection_proxy_base_v1';
 const CONNECTION_MODE_DIRECT = 'direct';
@@ -27,6 +30,10 @@ const LEGACY_SESSION_KEYS = ['skywebpro_session_v3'];
 const LEGACY_DRAFT_KEYS = ['skywebpro_drafts_v2'];
 const MAX_IMAGE_BYTES = 2000000;
 const MAX_VIDEO_BYTES = 50000000;
+const PROFILE_IMAGE_MAX_BYTES = 1000000;
+const PROFILE_IMAGE_MIME_TYPES = ['image/png', 'image/jpeg'];
+const PASS_THROUGH_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+const SERVICE_AUTH_CACHE = new Map();
 const IMAGE_UPLOAD_RETRY_ATTEMPTS = 2;
 const API_MEMORY_STORAGE = new Map();
 
@@ -67,6 +74,15 @@ function getChatApiBase() {
     return `${base}/xrpc`;
   }
   return DIRECT_BSKY_CHAT;
+}
+
+function getVideoApiBase() {
+  if (getConnectionMode() === CONNECTION_MODE_PROXY) {
+    const base = getProxyBaseUrl();
+    if (!base) throw new AppError('PROXY_BASE_REQUIRED', 'プロキシモードの接続先URLを設定してください。');
+    return `${base}/xrpc`;
+  }
+  return DIRECT_BSKY_VIDEO;
 }
 
 class AppError extends Error {
@@ -287,6 +303,7 @@ function switchSession(did) {
   store.activeDid = hit.did;
   writeSessionAccountsStore(store);
   mirrorLegacySession(hit);
+  SERVICE_AUTH_CACHE.clear();
   return hit.session;
 }
 
@@ -307,6 +324,7 @@ function removeSession(did = '') {
   writeSessionAccountsStore({ activeDid: nextActiveDid, accounts: nextAccounts });
   const active = nextAccounts.find(acc => acc.did === nextActiveDid) || null;
   mirrorLegacySession(active);
+  SERVICE_AUTH_CACHE.clear();
   return true;
 }
 
@@ -315,6 +333,7 @@ function removeSession(did = '') {
 // =============================================
 function saveSession(s, options = {})  {
   upsertSessionAccount(s, options);
+  SERVICE_AUTH_CACHE.clear();
 }
 
 function loadSession() {
@@ -483,15 +502,34 @@ async function apiGetOwnProfileRecord() {
   return data.value || null;
 }
 
+function validateProfileImageFile(file, label) {
+  if (!file) return;
+  const type = String(file.type || '').toLowerCase();
+  if (!PROFILE_IMAGE_MIME_TYPES.includes(type)) {
+    throw new Error(`${label}はPNGまたはJPEGのみ使用できます。`);
+  }
+  if (file.size > PROFILE_IMAGE_MAX_BYTES) {
+    throw new Error(`${label}は1MB以下にしてください（現在 ${(file.size / 1024 / 1024).toFixed(2)}MB）。`);
+  }
+}
+
 async function apiUpdateProfile({ displayName, description, avatarFile, bannerFile }) {
+  const preparedAvatar = avatarFile
+    ? await normalizeImageForUpload(avatarFile, { maxSide: 1500, maxBytes: PROFILE_IMAGE_MAX_BYTES })
+    : null;
+  const preparedBanner = bannerFile
+    ? await normalizeImageForUpload(bannerFile, { maxSide: 2000, maxBytes: PROFILE_IMAGE_MAX_BYTES })
+    : null;
+  validateProfileImageFile(preparedAvatar, 'アバター画像');
+  validateProfileImageFile(preparedBanner, 'バナー画像');
   const s = loadSession();
   const current = await apiGetOwnProfileRecord();
   const nextDisplayName = displayName ?? current?.displayName ?? '';
   const nextDescription = description ?? current?.description ?? '';
   const sameDisplayName = String(current?.displayName || '') === String(nextDisplayName || '');
   const sameDescription = String(current?.description || '') === String(nextDescription || '');
-  const needsAvatar = !!avatarFile;
-  const needsBanner = !!bannerFile;
+  const needsAvatar = !!preparedAvatar;
+  const needsBanner = !!preparedBanner;
   if (sameDisplayName && sameDescription && !needsAvatar && !needsBanner) {
     return { skipped: true };
   }
@@ -501,9 +539,9 @@ async function apiUpdateProfile({ displayName, description, avatarFile, bannerFi
     displayName: nextDisplayName,
     description: nextDescription,
   };
-  if (avatarFile) record.avatar = await apiUploadBlob(avatarFile);
+  if (preparedAvatar) record.avatar = await apiUploadBlob(preparedAvatar);
   else if (current?.avatar) record.avatar = current.avatar;
-  if (bannerFile) record.banner = await apiUploadBlob(bannerFile);
+  if (preparedBanner) record.banner = await apiUploadBlob(preparedBanner);
   else if (current?.banner) record.banner = current.banner;
   const res = await fetch(`${getPublicApiBase()}/com.atproto.repo.putRecord`, {
     method: 'POST',
@@ -697,6 +735,31 @@ async function apiGetPostThread(uri, depth = 6) {
   return res.json();
 }
 
+async function apiGetRecord(uri) {
+  const parts = String(uri || '').split('/');
+  if (parts.length < 5 || parts[0] !== 'at:') return null;
+  const repo = parts[2];
+  const collection = parts[3];
+  const rkey = parts[4];
+  const url = `${getPublicApiBase()}/com.atproto.repo.getRecord?repo=${encodeURIComponent(repo)}&collection=${encodeURIComponent(collection)}&rkey=${encodeURIComponent(rkey)}`;
+  const res = await fetch(url, { headers: getAuth() });
+  if (!res.ok) return null;
+  const data = await res.json().catch(() => ({}));
+  return {
+    uri: String(data.uri || uri),
+    cid: String(data.cid || ''),
+    value: data.value || null,
+  };
+}
+
+// 返信の返信では record.reply.root が本来のルートを指す。
+// 過去に root=parent で投稿された壊れた返信も、root をたどって正しいルートまで遡る。
+async function apiResolveThreadRootRef(uri, fallbackCid = '') {
+  const resolver = window.SKYWEBPRO_UTILS?.resolveThreadRootRef;
+  if (typeof resolver !== 'function') return null;
+  return resolver(uri, fallbackCid, apiGetRecord);
+}
+
 // =============================================
 //  DM（api.bsky.chat 専用ドメイン経由）
 //  ※ bsky.social/xrpc/ ではなく api.bsky.chat/xrpc/ を使う
@@ -766,8 +829,192 @@ async function apiGetOrCreateConvoWithMember(memberDid) {
 // =============================================
 //  投稿操作
 // =============================================
-async function apiUploadBlob(file) {
+async function getSessionPdsAud(signal = null) {
+  let session = null;
+  try { session = loadSession(); } catch {}
+  let pdsUrl = String(session?.pdsUrl || '');
+  if (!pdsUrl && session?.did) {
+    try {
+      const res = await fetch(`${getPublicApiBase()}/com.atproto.repo.describeRepo?repo=${encodeURIComponent(session.did)}`, {
+        headers: getAuth(),
+        signal: signal || undefined,
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        const svc = (data.didDoc?.service || []).find(s => s.id === '#atproto_pds' || s.type === 'AtprotoPersonalDataServer');
+        if (svc?.serviceEndpoint) pdsUrl = String(svc.serviceEndpoint);
+      }
+    } catch {}
+  }
+  if (!pdsUrl) pdsUrl = 'https://bsky.social';
+  const resolver = window.SKYWEBPRO_UTILS?.getServiceAuthAudFromUrl;
+  if (typeof resolver === 'function') return resolver(pdsUrl);
+  try {
+    return `did:web:${new URL(pdsUrl).hostname}`;
+  } catch {
+    return 'did:web:bsky.social';
+  }
+}
+
+async function apiGetServiceAuth(signal = null) {
+  // 動画サービスのアップロードは、動画サービス宛ではなく
+  // 「ユーザーのPDSの uploadBlob」用サービス認証トークンで認証される。
+  const params = new URLSearchParams({
+    aud: await getSessionPdsAud(signal),
+    lxm: 'com.atproto.repo.uploadBlob',
+    exp: String(Math.floor(Date.now() / 1000) + 1800),
+  });
+  const res = await fetch(`${getPublicApiBase()}/com.atproto.server.getServiceAuth?${params.toString()}`, {
+    headers: getAuth(),
+    signal: signal || undefined,
+  });
+  if (!res.ok) {
+    const e = await res.json().catch(() => ({}));
+    throw new Error(e.message || `動画アップロードの認証に失敗しました (${res.status})`);
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!data.token) throw new Error('動画アップロードの認証トークンを取得できませんでした。');
+  return data.token;
+}
+
+async function getCachedServiceAuth(force = false, signal = null) {
+  const now = Date.now();
+  const cached = SERVICE_AUTH_CACHE.get('video');
+  if (!force && cached && cached.expiresAt > now) return cached.token;
+  const token = await apiGetServiceAuth(signal);
+  SERVICE_AUTH_CACHE.set('video', { token, expiresAt: now + 20 * 60 * 1000 });
+  return token;
+}
+
+async function apiVideoFetch(url, init = {}, signal = null) {
+  const attempt = async forceNewToken => {
+    const token = await getCachedServiceAuth(forceNewToken, signal);
+    try {
+      return await fetch(url, {
+        ...init,
+        headers: { ...(init.headers || {}), Authorization: `Bearer ${token}` },
+        signal: signal || undefined,
+      });
+    } catch (e) {
+      if (e?.name === 'AbortError') throw e;
+      throw new Error('動画サービスへ接続できませんでした。プロキシモードでお試しください。');
+    }
+  };
+  let res = await attempt(false);
+  if ((res.status === 401 || res.status === 403) && !signal?.aborted) {
+    res = await attempt(true);
+  }
+  return res;
+}
+
+async function throwVideoError(res, fallback) {
+  const e = await res.json().catch(() => ({}));
+  const err = new Error(e.message || e.error || fallback);
+  err.status = res.status;
+  err.retryable = res.status === 408 || res.status === 429 || res.status >= 500;
+  throw err;
+}
+
+// Blueskyの動画は専用サービスで処理されたblobが必要。
+// startUpload → uploadPart → finishUpload → getJobStatus の順で進める。
+async function apiUploadVideo(file, options = {}) {
+  const signal = options.signal || null;
+  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
+  const type = String(file?.type || '').toLowerCase();
+  if (type && type !== 'video/mp4') throw new Error('動画はMP4形式のみ対応しています。');
+  if (file.size > MAX_VIDEO_BYTES) {
+    throw new Error(`動画サイズが大きすぎます（最大 ${(MAX_VIDEO_BYTES / 1024 / 1024).toFixed(0)}MB）。`);
+  }
+
+  const base = getVideoApiBase();
+  const start = await apiVideoFetch(`${base}/app.bsky.video.startUpload`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      sizeBytes: file.size,
+      mimeType: 'video/mp4',
+      name: String(file.name || 'video.mp4').slice(0, 200),
+    }),
+  }, signal);
+  if (!start.ok) await throwVideoError(start, `動画アップロードの開始に失敗しました (${start.status})`);
+
+  const session = await start.json().catch(() => ({}));
+  const jobId = String(session.jobId || '');
+  const partSize = Number(session.partSizeBytes || 0);
+  const partCount = Number(session.partCount || 0);
+  if (!jobId || !(partSize > 0) || !(partCount > 0)) {
+    throw new Error('動画アップロードの応答が不正です。');
+  }
+
+  onProgress?.({ phase: 'video-upload', part: 0, parts: partCount });
+  for (let partNumber = 1; partNumber <= partCount; partNumber += 1) {
+    const startByte = (partNumber - 1) * partSize;
+    const part = file.slice(startByte, Math.min(file.size, startByte + partSize));
+    const res = await apiVideoFetch(
+      `${base}/app.bsky.video.uploadPart?jobId=${encodeURIComponent(jobId)}&partNumber=${partNumber}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: part,
+      },
+      signal
+    );
+    if (!res.ok) {
+      apiVideoFetch(`${base}/app.bsky.video.abortUpload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jobId }),
+      }, signal).catch(() => {});
+      await throwVideoError(res, `動画のアップロードに失敗しました (${res.status})`);
+    }
+    onProgress?.({ phase: 'video-upload', part: partNumber, parts: partCount });
+  }
+
+  onProgress?.({ phase: 'video-processing' });
+  const finish = await apiVideoFetch(`${base}/app.bsky.video.finishUpload`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jobId }),
+  }, signal);
+  if (!finish.ok) await throwVideoError(finish, `動画のアップロード確定に失敗しました (${finish.status})`);
+
+  const finished = await finish.json().catch(() => ({}));
+  const completedJobId = String(finished.completedJobId || jobId);
+  let status = finished.jobStatus || { jobId: completedJobId, state: 'JOB_STATE_ENCODING' };
+  const deadline = Date.now() + VIDEO_JOB_TIMEOUT_MS;
+
+  while (Date.now() < deadline) {
+    if (status.state === 'JOB_STATE_COMPLETED' && status.blob) {
+      return { blob: status.blob, aspectRatio: await getMediaAspectRatio(file) };
+    }
+    if (status.state === 'JOB_STATE_FAILED') {
+      throw new Error(status.message || status.error || '動画の処理に失敗しました。');
+    }
+    onProgress?.({ phase: 'video-processing', progress: Number(status.progress || 0) });
+    await waitMsAbortable(VIDEO_JOB_POLL_MS, signal);
+    const res = await apiVideoFetch(
+      `${base}/app.bsky.video.getJobStatus?jobId=${encodeURIComponent(completedJobId)}`,
+      {},
+      signal
+    );
+    if (!res.ok) {
+      if (res.status === 404) throw new Error('動画の処理状況を取得できませんでした。');
+      continue;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (data.jobStatus) status = data.jobStatus;
+  }
+
+  throw new Error('動画の処理がタイムアウトしました。時間をおいて再試行してください。');
+}
+
+// プロキシが再エンコードした場合は、実際に保存された画像の寸法が
+// X-Skyproxy-Image-Width/Height で返る。レコードの aspectRatio はそれに合わせる。
+async function apiUploadBlobDetailed(file, options = {}) {
   if (!file || typeof file.size !== 'number') throw new Error('画像ファイルが不正です');
+  if (String(file.type || '').startsWith('video/')) {
+    return await apiUploadVideo(file, options);
+  }
   const isProxyMode = getConnectionMode() === CONNECTION_MODE_PROXY;
   const maxBytes = String(file.type || '').startsWith('video/') ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES;
   if (!isProxyMode && file.size > maxBytes) {
@@ -778,13 +1025,56 @@ async function apiUploadBlob(file) {
     method: 'POST',
     headers: { ...getAuth(), 'Content-Type': file.type },
     body: buf,
+    signal: options.signal || undefined,
   });
-  if (!res.ok) { const e = await res.json().catch(()=>({})); throw new Error(e.message||'画像アップロード失敗'); }
-  return (await res.json()).blob;
+  if (!res.ok) {
+    const e = await res.json().catch(()=>({}));
+    const err = new Error(e.message || '画像アップロード失敗');
+    err.status = res.status;
+    err.retryable = res.status === 408 || res.status === 429 || res.status >= 500;
+    throw err;
+  }
+  const data = await res.json();
+  const width = Number(res.headers.get('X-Skyproxy-Image-Width') || 0);
+  const height = Number(res.headers.get('X-Skyproxy-Image-Height') || 0);
+  const aspectRatio = Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0
+    ? { width: Math.round(width), height: Math.round(height) }
+    : null;
+  return { blob: data.blob, aspectRatio };
+}
+
+async function apiUploadBlob(file) {
+  const uploaded = await apiUploadBlobDetailed(file);
+  return uploaded.blob;
 }
 
 function waitMs(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function createAbortError() {
+  const err = new Error('アップロードをキャンセルしました');
+  err.name = 'AbortError';
+  err.code = 'UPLOAD_CANCELLED';
+  return err;
+}
+
+function waitMsAbortable(ms, signal = null) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createAbortError());
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError());
+    };
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
 }
 
 async function withRetry(fn, options = {}) {
@@ -810,15 +1100,17 @@ async function withRetry(fn, options = {}) {
   throw lastError || new AppError('RETRY_FAILED', '通信に失敗しました');
 }
 
-async function apiUploadBlobWithRetry(file, maxAttempts = IMAGE_UPLOAD_RETRY_ATTEMPTS) {
+async function apiUploadBlobWithRetry(file, maxAttempts = IMAGE_UPLOAD_RETRY_ATTEMPTS, options = {}) {
   let lastError = null;
   const attempts = Math.max(1, Number(maxAttempts || 1));
+  const signal = options.signal || null;
   for (let i = 1; i <= attempts; i += 1) {
     try {
-      return await apiUploadBlob(file);
+      return await apiUploadBlobDetailed(file, options);
     } catch (e) {
       lastError = e;
-      if (i < attempts) await waitMs(250 * i);
+      if (e?.name === 'AbortError' || e?.retryable === false) break;
+      if (i < attempts) await waitMsAbortable(250 * i, signal);
     }
   }
   throw lastError || new Error('画像アップロード失敗');
@@ -841,7 +1133,163 @@ function detectFacets(text) {
   return facets;
 }
 
-async function apiPost(text, images = [], replyTo = null, replyRestriction = null, quoteUri = null, quoteCid = null) {
+function getImageDimensions(file) {
+  if (typeof createImageBitmap === 'function') {
+    return createImageBitmap(file, { imageOrientation: 'from-image' })
+      .then(bitmap => {
+        const dims = { width: bitmap.width, height: bitmap.height };
+        if (typeof bitmap.close === 'function') bitmap.close();
+        return dims;
+      })
+      .catch(() => getImageDimensionsViaElement(file));
+  }
+  return getImageDimensionsViaElement(file);
+}
+
+function getImageDimensionsViaElement(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    const done = fn => {
+      URL.revokeObjectURL(url);
+      fn();
+    };
+    img.onload = () => done(() => resolve({ width: img.naturalWidth, height: img.naturalHeight }));
+    img.onerror = () => done(() => reject(new Error('画像寸法の取得に失敗しました')));
+    img.src = url;
+  });
+}
+
+function getVideoDimensions(file) {
+  return new Promise(resolve => {
+    const url = URL.createObjectURL(file);
+    const video = document.createElement('video');
+    let settled = false;
+    let timer = null;
+    const done = dims => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      URL.revokeObjectURL(url);
+      video.removeAttribute('src');
+      resolve(dims);
+    };
+    timer = setTimeout(() => done(null), 10000);
+    video.preload = 'metadata';
+    video.muted = true;
+    video.onloadedmetadata = () => {
+      done(video.videoWidth > 0 && video.videoHeight > 0
+        ? { width: video.videoWidth, height: video.videoHeight }
+        : null);
+    };
+    video.onerror = () => done(null);
+    video.src = url;
+  });
+}
+
+async function decodeImageFile(file) {
+  if (typeof createImageBitmap === 'function') {
+    try {
+      return await createImageBitmap(file, { imageOrientation: 'from-image' });
+    } catch {}
+  }
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(img);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('画像を読み込めませんでした'));
+    };
+    img.src = url;
+  });
+}
+
+function canvasToBlob(canvas, type, quality) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(blob => {
+      if (blob) resolve(blob);
+      else reject(new Error('画像の変換に失敗しました。'));
+    }, type, quality);
+  });
+}
+
+// HEIC/AVIFなどブラウザ側で扱いにくい形式をJPEGへ変換する。
+// JPEG/PNG/WebP/GIFはそのまま送る（アニメーションや透過を維持）。
+async function normalizeImageForUpload(file, options = {}) {
+  if (!file) return file;
+  const type = String(file.type || '').toLowerCase();
+  if (PASS_THROUGH_IMAGE_TYPES.includes(type)) return file;
+
+  let decoded;
+  try {
+    decoded = await decodeImageFile(file);
+  } catch {
+    throw new Error(`${file.name || '画像'}はブラウザで変換できません。JPEG/PNGで保存し直してください。`);
+  }
+
+  const width = Number(decoded.width || decoded.naturalWidth || 0);
+  const height = Number(decoded.height || decoded.naturalHeight || 0);
+  if (!(width > 0 && height > 0)) {
+    if (typeof decoded.close === 'function') decoded.close();
+    throw new Error(`${file.name || '画像'}の寸法を取得できませんでした。`);
+  }
+
+  const maxSide = Math.max(1, Number(options.maxSide || 4000));
+  const maxBytes = Math.max(0, Number(options.maxBytes || MAX_IMAGE_BYTES));
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    if (typeof decoded.close === 'function') decoded.close();
+    throw new Error('画像の変換に失敗しました。');
+  }
+
+  let scale = Math.min(1, maxSide / Math.max(width, height));
+  let blob = null;
+  try {
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      canvas.width = Math.max(1, Math.round(width * scale));
+      canvas.height = Math.max(1, Math.round(height * scale));
+      ctx.drawImage(decoded, 0, 0, canvas.width, canvas.height);
+      for (const quality of [0.92, 0.85, 0.75, 0.65]) {
+        blob = await canvasToBlob(canvas, 'image/jpeg', quality);
+        if (!maxBytes || blob.size <= maxBytes) break;
+      }
+      if (!maxBytes || (blob && blob.size <= maxBytes)) break;
+      scale *= 0.8;
+      if (scale < 0.05) break;
+    }
+  } finally {
+    if (typeof decoded.close === 'function') decoded.close();
+  }
+  if (!blob) throw new Error('画像の変換に失敗しました。');
+
+  const base = String(file.name || 'image').replace(/\.[^.]+$/, '') || 'image';
+  return new File([blob], `${base}.jpg`, { type: 'image/jpeg', lastModified: Date.now() });
+}
+
+// 本家クライアントは aspectRatio 未指定を 1:1 とみなすため、必ず実寸比を添える
+async function getMediaAspectRatio(file) {
+  const type = String(file?.type || '');
+  try {
+    const dims = type.startsWith('video/')
+      ? await getVideoDimensions(file)
+      : await getImageDimensions(file);
+    if (!dims) return null;
+    const width = Math.round(Number(dims.width));
+    const height = Math.round(Number(dims.height));
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width < 1 || height < 1) return null;
+    return { width, height };
+  } catch {
+    return null;
+  }
+}
+
+async function apiPost(text, images = [], replyTo = null, replyRestriction = null, quoteUri = null, quoteCid = null, options = {}) {
+  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
   const s = loadSession();
   const record = { $type: 'app.bsky.feed.post', text, createdAt: new Date().toISOString() };
   const facets = detectFacets(text);
@@ -855,9 +1303,21 @@ async function apiPost(text, images = [], replyTo = null, replyRestriction = nul
       const entry = images[i];
       const f = entry?.file || entry;
       try {
-        const blob = await apiUploadBlobWithRetry(f, IMAGE_UPLOAD_RETRY_ATTEMPTS);
-        imgs.push({ alt: String(entry?.alt || ''), image: blob });
+        const isVideo = String(f?.type || '').startsWith('video/');
+        if (!isVideo) onProgress?.({ phase: 'preparing', index: i + 1, total: images.length });
+        const prepared = isVideo ? f : await normalizeImageForUpload(f);
+        if (!isVideo) onProgress?.({ phase: 'uploading', index: i + 1, total: images.length });
+        const [uploaded, localAspectRatio] = await Promise.all([
+          apiUploadBlobWithRetry(prepared, IMAGE_UPLOAD_RETRY_ATTEMPTS, options),
+          getMediaAspectRatio(prepared),
+        ]);
+        // プロキシが実際に保存した寸法があれば最優先。無ければ元ファイルの寸法。
+        const aspectRatio = uploaded.aspectRatio || localAspectRatio;
+        const embedImage = { alt: String(entry?.alt || ''), image: uploaded.blob };
+        if (aspectRatio) embedImage.aspectRatio = aspectRatio;
+        imgs.push(embedImage);
       } catch (e) {
+        if (e?.name === 'AbortError' || e?.code === 'UPLOAD_CANCELLED') throw e;
         failedUploads.push({ index: i, name: String(f?.name || `image-${i + 1}`), reason: e?.message || 'upload_failed' });
       }
     }
@@ -869,6 +1329,7 @@ async function apiPost(text, images = [], replyTo = null, replyRestriction = nul
     }
     if (images.length === 1 && String(images[0]?.file?.type || images[0]?.type || '').startsWith('video/')) {
       record.embed = { $type: 'app.bsky.embed.video', video: imgs[0].image, alt: imgs[0].alt };
+      if (imgs[0].aspectRatio) record.embed.aspectRatio = imgs[0].aspectRatio;
     } else {
       record.embed = { $type: 'app.bsky.embed.images', images: imgs };
     }
@@ -886,10 +1347,12 @@ async function apiPost(text, images = [], replyTo = null, replyRestriction = nul
     };
   }
 
+  if (options.signal?.aborted) throw createAbortError();
   const res = await fetch(`${getPublicApiBase()}/com.atproto.repo.createRecord`, {
     method: 'POST',
     headers: { ...getAuth(), 'Content-Type': 'application/json' },
     body: JSON.stringify({ repo: s.did, collection: 'app.bsky.feed.post', record }),
+    signal: options.signal || undefined,
   });
   if (!res.ok) { const e = await res.json().catch(()=>({})); throw new Error(e.message||'投稿失敗'); }
   const result = await res.json();
