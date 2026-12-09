@@ -487,9 +487,28 @@ const withTokenRefresh = withAuth;
 // =============================================
 async function apiGetProfile(actor) {
   const s = loadSession();
-  const t = (actor || s.handle).replace(/^@/, '');
-  const res = await fetch(`${getPublicApiBase()}/app.bsky.actor.getProfile?actor=${encodeURIComponent(t)}`, { headers: getAuth() });
-  if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(e.error || e.message || 'プロフィール取得失敗'); }
+  // 旧セッション等で handle が空の場合に actor= で400にならないようDIDへフォールバック
+  const t = String(actor || s?.handle || s?.did || '').replace(/^@/, '').trim();
+  if (!t) throw new Error('プロフィール取得対象が不正です');
+  const fetchProfile = value => fetch(
+    `${getPublicApiBase()}/app.bsky.actor.getProfile?actor=${encodeURIComponent(value)}`,
+    { headers: getAuth() }
+  );
+
+  let res = await fetchProfile(t);
+  // 自分のプロフィール取得でhandleが古い等により400になった場合はDIDで再試行
+  if (!res.ok && !actor && res.status === 400 && s?.did && s.did !== t) {
+    console.warn('[getProfile] retry with DID after 400', { actor: t });
+    res = await fetchProfile(s.did);
+  }
+  if (!res.ok) {
+    const e = await res.json().catch(() => ({}));
+    const err = new Error(e.message || e.error || `プロフィール取得失敗 (${res.status})`);
+    err.status = res.status;
+    err.detail = e;
+    console.error('[getProfile] failed', res.status, e, { actor: t });
+    throw err;
+  }
   return res.json();
 }
 
