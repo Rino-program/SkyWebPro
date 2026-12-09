@@ -37,6 +37,8 @@ const APP_MAX_VIDEO_BYTES = Number(C.APP_MAX_VIDEO_BYTES || 50000000);
 const SUPPORTED_VIDEO_MIME_TYPE = 'video/mp4';
 let composePreviewUrls = new Map();
 let quickPreviewUrls = new Map();
+const quotePendingImgs = new Map();
+const quotePreviewUrls = new Map();
 let composeDragIndex = -1;
 let quickDragIndex = -1;
 let uploadAbortController = null;
@@ -3808,6 +3810,76 @@ function renderQuickPreviews() {
   renderImageAssist('quick');
 }
 
+function getQuotePendingImgs(rkey) {
+  return quotePendingImgs.get(String(rkey || '')) || [];
+}
+
+function renderQuotePreviews(rkey, scopeEl = null) {
+  const key = String(rkey || '');
+  const qc = scopeEl || null;
+  const area = qc?.querySelector('.quote-preview');
+  if (!area) return;
+  const files = getQuotePendingImgs(key);
+  let cache = quotePreviewUrls.get(key);
+  if (!cache) {
+    cache = new Map();
+    quotePreviewUrls.set(key, cache);
+  }
+  ensurePreviewUrls(files, cache);
+  if (!files.length) {
+    area.innerHTML = '';
+    area.classList.add('hidden');
+    prunePreviewUrls([], cache);
+    return;
+  }
+  area.classList.remove('hidden');
+  area.innerHTML = files.map((f, i) => `
+    <div class="preview-thumb">
+      <div class="preview-media"><img src="${cache.get(f)}" alt=""/></div>
+      <button class="preview-rm" data-quote-remove="${i}" data-rkey="${key}" type="button" aria-label="画像${i + 1}を削除">✕</button>
+    </div>`).join('');
+  prunePreviewUrls(files, cache);
+}
+
+function addQuoteFiles(rkey, files, scopeEl = null) {
+  const key = String(rkey || '');
+  if (!key || !files.length) return;
+  const existing = getQuotePendingImgs(key);
+  const rem = 4 - existing.length;
+  if (rem <= 0) {
+    showToast('画像は最大4枚です。', 'info');
+    return;
+  }
+  const valid = files.filter(f => String(f.type || '').startsWith('image/'));
+  if (!valid.length) {
+    showToast('画像ファイルを選択してください。', 'error');
+    return;
+  }
+  const isProxyMode = getSafeConnectionConfig().mode === 'proxy';
+  const sizeOk = isProxyMode ? valid : valid.filter(f => f.size <= APP_MAX_IMAGE_BYTES);
+  const rejected = isProxyMode ? 0 : valid.length - sizeOk.length;
+  const next = existing.concat(sizeOk.slice(0, rem));
+  quotePendingImgs.set(key, next);
+  if (rejected > 0) showToast(`2MBを超える画像を ${rejected} 枚除外しました`, 'info');
+  if (sizeOk.length > rem) showToast(`画像は最大4枚です。${Math.max(0, rem)}枚追加しました。`, 'info');
+  renderQuotePreviews(key, scopeEl);
+}
+
+function clearQuoteMedia(rkey, scopeEl = null) {
+  const key = String(rkey || '');
+  quotePendingImgs.delete(key);
+  const cache = quotePreviewUrls.get(key);
+  if (cache) {
+    prunePreviewUrls([], cache);
+    quotePreviewUrls.delete(key);
+  }
+  const area = scopeEl?.querySelector('.quote-preview');
+  if (area) {
+    area.innerHTML = '';
+    area.classList.add('hidden');
+  }
+}
+
 function setReply(uri, cid, handle, rootUri = '', rootCid = '') {
   const target = {
     uri,
@@ -4130,19 +4202,26 @@ function insertQuickNoteToCompose() {
 // 引用リポスト投稿
 async function handleQuotePost(btn) {
   const { quoteUri, quoteCid, rkey } = btn.dataset;
-  const ta = document.querySelector(`#qc-${rkey} .quote-compose-ta`);
+  const qc = btn.closest('.post-card')?.querySelector('.quote-compose') || null;
+  const ta = qc?.querySelector('.quote-compose-ta');
   const text = ta?.value.trim() || '';
+  const images = getQuotePendingImgs(rkey);
   setLoading(btn, true);
   try {
-    await withAuth(() => apiPost(text, [], null, null, quoteUri, quoteCid));
+    await withAuth(() => apiPost(text, images, null, null, quoteUri, quoteCid));
     showToast('引用投稿しました！', 'success');
-    const qc = document.getElementById(`qc-${rkey}`);
     if (qc) qc.classList.add('hidden');
     if (ta) ta.value = '';
+    clearQuoteMedia(rkey, qc);
     reloadTab('home');
   } catch(e) {
-    const backedUp = backupFailedPostToDraft(text, 0, `引用投稿失敗: ${quoteUri || ''}`);
-    showErrorToast(e, backedUp ? '引用投稿に失敗したため、本文を下書きに保存しました。' : '引用投稿に失敗しました。');
+    const backedUp = backupFailedPostToDraft(text, images.length, `引用投稿失敗: ${quoteUri || ''}`);
+    const backupMessage = backedUp
+      ? (images.length
+        ? '引用投稿に失敗したため下書きに保存しました。画像は再添付が必要です。'
+        : '引用投稿に失敗したため、本文を下書きに保存しました。')
+      : '引用投稿に失敗しました。';
+    showErrorToast(e, backupMessage);
   }
   finally { setLoading(btn, false); }
 }
@@ -4768,6 +4847,12 @@ function bindAll() {
   });
   document.getElementById('compose-text').addEventListener('keydown', e => { if ((e.metaKey||e.ctrlKey) && e.key === 'Enter') handlePost(); });
   document.getElementById('image-input').addEventListener('change', handleImageSelect);
+  document.addEventListener('change', e => {
+    const input = e.target instanceof Element ? e.target.closest('.quote-image-input') : null;
+    if (!input) return;
+    addQuoteFiles(input.dataset.rkey, Array.from(input.files || []), input.closest('.quote-compose'));
+    input.value = '';
+  });
   document.getElementById('quick-post-image-input')?.addEventListener('change', handleQuickImageSelect);
   document.getElementById('post-btn').addEventListener('click', handlePost);
   document.getElementById('upload-cancel-btn')?.addEventListener('click', () => {
@@ -4991,6 +5076,16 @@ function bindAll() {
   ['click', 'keydown', 'pointerdown', 'touchstart', 'scroll'].forEach(evt => {
     document.addEventListener(evt, resetInactivityTimer, { passive: true });
   });
+
+  const backToTopBtn = document.getElementById('back-to-top-btn');
+  const updateBackToTop = () => {
+    backToTopBtn?.classList.toggle('hidden', window.scrollY < 600);
+  };
+  window.addEventListener('scroll', updateBackToTop, { passive: true });
+  backToTopBtn?.addEventListener('click', () => {
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  });
+  updateBackToTop();
 }
 
 async function handleLogin() {
@@ -5461,8 +5556,22 @@ async function handleDelegatedClick(e) {
   if (quoteBtn) {
     const rkey = quoteBtn.closest('.post-card')?.querySelector('.quote-post-btn')?.dataset.rkey
                || quoteBtn.dataset.uri?.split('/').pop();
-    const qc = document.getElementById(`qc-${rkey}`);
-    if (qc) qc.classList.toggle('hidden');
+    const qc = quoteBtn.closest('.post-card')?.querySelector('.quote-compose') || null;
+    if (qc) {
+      qc.classList.toggle('hidden');
+      if (!qc.classList.contains('hidden')) renderQuotePreviews(rkey, qc);
+    }
+    return;
+  }
+  // 引用画像の削除
+  const quoteRemoveBtn = e.target.closest('[data-quote-remove]');
+  if (quoteRemoveBtn) {
+    const key = quoteRemoveBtn.dataset.rkey;
+    const index = Number(quoteRemoveBtn.dataset.quoteRemove);
+    const files = getQuotePendingImgs(key).slice();
+    files.splice(index, 1);
+    quotePendingImgs.set(key, files);
+    renderQuotePreviews(key, quoteRemoveBtn.closest('.quote-compose'));
     return;
   }
   // 引用投稿確定
@@ -5471,8 +5580,10 @@ async function handleDelegatedClick(e) {
   // 引用キャンセル
   const quoteCancelBtn = e.target.closest('.quote-cancel-btn');
   if (quoteCancelBtn) {
-    const qc = document.getElementById(`qc-${quoteCancelBtn.dataset.rkey}`);
+    const rkey = quoteCancelBtn.dataset.rkey;
+    const qc = quoteCancelBtn.closest('.quote-compose') || null;
     if (qc) qc.classList.add('hidden');
+    clearQuoteMedia(rkey, qc);
     return;
   }
   // 返信スレッド表示トグル

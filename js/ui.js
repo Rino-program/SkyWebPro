@@ -333,9 +333,14 @@ function renderPostCard(item, myDid, opts = {}) {
         </a>
       </div>
       <!-- 引用入力（折り畳み） -->
-      <div class="quote-compose hidden" id="qc-${rkey}">
+      <div class="quote-compose hidden">
         <textarea class="quote-compose-ta" placeholder="引用コメントを入力（省略可）" rows="2" maxlength="280"></textarea>
+        <div class="quote-preview preview-area hidden"></div>
         <div class="quote-compose-footer">
+          <label class="tool-btn quote-image-label" title="画像を追加（最大4枚）">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><polyline points="21 15 16 10 5 21"/></svg>
+            <input type="file" class="quote-image-input" data-rkey="${rkey}" accept="image/*" multiple style="display:none"/>
+          </label>
           <button class="btn-post quote-post-btn" data-quote-uri="${uri}" data-quote-cid="${cid}" data-rkey="${rkey}">
             <span class="btn-text">引用投稿</span>
             <span class="btn-spinner hidden"><svg width="14" height="14" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" stroke-dasharray="40" stroke-dashoffset="20" class="spin-el"/></svg></span>

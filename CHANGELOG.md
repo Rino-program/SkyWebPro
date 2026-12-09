@@ -11,6 +11,9 @@ All notable changes to this project are documented in this file.
 - HEIC/AVIFなどブラウザが変換できる画像形式のJPEG変換アップロード。
 - PNG/WebP/GIF再エンコード時の透過保持（PNG/WebP出力）。
 - 投稿内の最初のYouTubeリンクをYouTubeプレイヤーとして埋め込み表示。
+- 引用投稿に画像を添付できるように対応（recordWithMedia）。
+- 一番上へ戻るフローティングボタンを追加。
+- 返信の返信のネストを視覚的に分かりやすくするインデント・縦線を追加。
 - 通知カードに対象投稿の文脈プレビュー表示。
 - 同一投稿・同一通知種別の通知集約表示（アクター展開対応）。
 - 通知更新間隔の設定UI（15秒〜5分）。

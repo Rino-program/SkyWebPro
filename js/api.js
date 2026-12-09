@@ -1295,7 +1295,9 @@ async function apiPost(text, images = [], replyTo = null, replyRestriction = nul
   const facets = detectFacets(text);
   if (facets.length) record.facets = facets;
 
-  // 画像 or 引用リポスト embed
+  const quoteRef = quoteUri && quoteCid ? { uri: quoteUri, cid: quoteCid } : null;
+
+  // 画像 or 引用リポスト embed（両方なら recordWithMedia）
   if (images.length) {
     const imgs = [];
     const failedUploads = [];
@@ -1327,16 +1329,24 @@ async function apiPost(text, images = [], replyTo = null, replyRestriction = nul
       err.failedUploads = failedUploads;
       throw err;
     }
+    let mediaEmbed;
     if (images.length === 1 && String(images[0]?.file?.type || images[0]?.type || '').startsWith('video/')) {
-      record.embed = { $type: 'app.bsky.embed.video', video: imgs[0].image, alt: imgs[0].alt };
-      if (imgs[0].aspectRatio) record.embed.aspectRatio = imgs[0].aspectRatio;
+      mediaEmbed = { $type: 'app.bsky.embed.video', video: imgs[0].image, alt: imgs[0].alt };
+      if (imgs[0].aspectRatio) mediaEmbed.aspectRatio = imgs[0].aspectRatio;
     } else {
-      record.embed = { $type: 'app.bsky.embed.images', images: imgs };
+      mediaEmbed = { $type: 'app.bsky.embed.images', images: imgs };
     }
-  } else if (quoteUri && quoteCid) {
+    record.embed = quoteRef
+      ? {
+        $type: 'app.bsky.embed.recordWithMedia',
+        record: { $type: 'app.bsky.embed.record', record: quoteRef },
+        media: mediaEmbed,
+      }
+      : mediaEmbed;
+  } else if (quoteRef) {
     record.embed = {
       $type: 'app.bsky.embed.record',
-      record: { uri: quoteUri, cid: quoteCid },
+      record: quoteRef,
     };
   }
 
