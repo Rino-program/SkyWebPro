@@ -1127,10 +1127,68 @@ function detectFacets(text) {
   const urlRe = /https?:\/\/[^\s\u3000-\u9fff\uff00-\uffef<>\[\]{}|\\^`"]+/g;
   const menRe = /@([\w.-]+\.\w{2,})/g;
   const tagRe = /#([\w\u3040-\u9fff\u4e00-\u9fff]+)/g;
-  while ((m = urlRe.exec(text)) !== null) add(m[0], m.index, { $type: 'app.bsky.richtext.facet#link', uri: m[0] });
+  while ((m = urlRe.exec(text)) !== null) {
+    let uri = m[0];
+    try {
+      const parsed = new URL(uri);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+      uri = parsed.href;
+    } catch {
+      continue;
+    }
+    add(m[0], m.index, { $type: 'app.bsky.richtext.facet#link', uri });
+  }
   while ((m = menRe.exec(text)) !== null) add(m[0], m.index, { $type: 'app.bsky.richtext.facet#mention', did: `did:handle:${m[1]}` });
   while ((m = tagRe.exec(text)) !== null) add(m[0], m.index, { $type: 'app.bsky.richtext.facet#tag', tag: m[1] });
-  return facets;
+
+  // facetは重複・交差していると不正になるため、開始位置順に整理して重なりを除外する
+  facets.sort((a, b) => a.index.byteStart - b.index.byteStart || a.index.byteEnd - b.index.byteEnd);
+  const normalized = [];
+  let lastEnd = -1;
+  for (const facet of facets) {
+    if (facet.index.byteStart < lastEnd) continue;
+    normalized.push(facet);
+    lastEnd = facet.index.byteEnd;
+  }
+  return normalized;
+}
+
+async function resolveHandleToDid(handle) {
+  const value = String(handle || '').replace(/^@/, '').trim();
+  if (!value) return '';
+  try {
+    const res = await fetch(`${getPublicApiBase()}/com.atproto.identity.resolveHandle?handle=${encodeURIComponent(value)}`, {
+      headers: getAuth(),
+    });
+    if (!res.ok) return '';
+    const data = await res.json().catch(() => ({}));
+    return String(data.did || '');
+  } catch {
+    return '';
+  }
+}
+
+// detectFacets の mention は did:handle: の仮値なので、投稿前に実DIDへ解決する。
+// 解決できなかったメンションはfacetを外し、本文だけは投稿できるようにする。
+async function resolveMentionFacets(facets) {
+  if (!Array.isArray(facets) || !facets.length) return facets;
+  const cache = new Map();
+  const out = [];
+  for (const facet of facets) {
+    const features = [];
+    for (const feature of facet?.features || []) {
+      if (feature?.$type === 'app.bsky.richtext.facet#mention' && /^did:handle:/i.test(String(feature.did || ''))) {
+        const handle = String(feature.did).slice('did:handle:'.length);
+        if (!cache.has(handle)) cache.set(handle, await resolveHandleToDid(handle));
+        const did = cache.get(handle);
+        if (did) features.push({ ...feature, did });
+      } else {
+        features.push(feature);
+      }
+    }
+    if (features.length) out.push({ ...facet, features });
+  }
+  return out;
 }
 
 function getImageDimensions(file) {
@@ -1292,7 +1350,7 @@ async function apiPost(text, images = [], replyTo = null, replyRestriction = nul
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
   const s = loadSession();
   const record = { $type: 'app.bsky.feed.post', text, createdAt: new Date().toISOString() };
-  const facets = detectFacets(text);
+  const facets = await resolveMentionFacets(detectFacets(text));
   if (facets.length) record.facets = facets;
 
   const quoteRef = quoteUri && quoteCid ? { uri: quoteUri, cid: quoteCid } : null;
@@ -1351,6 +1409,9 @@ async function apiPost(text, images = [], replyTo = null, replyRestriction = nul
   }
 
   if (replyTo) {
+    if (!replyTo.uri || !replyTo.cid || !replyTo.rootUri || !replyTo.rootCid) {
+      throw new Error('返信先の情報が不足しています。画面を再読み込みして再試行してください。');
+    }
     record.reply = {
       root:   { uri: replyTo.rootUri, cid: replyTo.rootCid },
       parent: { uri: replyTo.uri,     cid: replyTo.cid },
@@ -1364,7 +1425,17 @@ async function apiPost(text, images = [], replyTo = null, replyRestriction = nul
     body: JSON.stringify({ repo: s.did, collection: 'app.bsky.feed.post', record }),
     signal: options.signal || undefined,
   });
-  if (!res.ok) { const e = await res.json().catch(()=>({})); throw new Error(e.message||'投稿失敗'); }
+  if (!res.ok) {
+    const e = await res.json().catch(()=>({}));
+    const err = new Error(e.message || e.error || `投稿失敗 (${res.status})`);
+    err.status = res.status;
+    err.detail = e;
+    console.error('[createRecord] failed', res.status, e, {
+      reply: record.reply || null,
+      facets: Array.isArray(record.facets) ? record.facets.length : 0,
+    });
+    throw err;
+  }
   const result = await res.json();
   if (replyRestriction && replyRestriction !== 'everybody') {
     await apiSetThreadgate(result.uri, replyRestriction).catch(() => {});
