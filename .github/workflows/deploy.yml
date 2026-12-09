@@ -41,7 +41,11 @@ jobs:
         with:
           # フロントエンドの静的ファイルのみ公開（サーバー用PHPなどは含めない）
           path: '_site'
+          # 再実行時に同名アーティファクトが衝突しないよう attempt ごとに分ける
+          name: "github-pages-${{ github.run_attempt }}"
 
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: "github-pages-${{ github.run_attempt }}"
